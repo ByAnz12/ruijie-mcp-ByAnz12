@@ -1,4 +1,4 @@
-# ruijie-mcp — MCP server untuk switch Ruijie RG-ES226GC-P (TOKO)
+# ruijie-mcp-ByAnz12
 
 Server MCP (Model Context Protocol) **lokal** supaya Hermes bisa membaca — dan
 dengan konfirmasi, mengubah — switch manage Ruijie di toko `192.168.1.1`.
