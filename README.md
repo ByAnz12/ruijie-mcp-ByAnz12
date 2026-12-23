@@ -127,3 +127,17 @@ Sebelum tool tulis dipakai, cek dulu lewat read-only bahwa option "Port 7" berni
 
 ## Lisensi
 MIT, lihat file `LICENSE`.
+
+## Tool baru: PoE dan watchdog (tulis dengan plan/apply)
+| Tool | Fungsi |
+|---|---|
+| `ruijie_poe_watchdog` | baca status watchdog PoE dan interval (read-only) |
+| `ruijie_poe_forced` | baca status Non-Standard (Forced PoE) per port (read-only) |
+| `ruijie_poe_watchdog_plan` | pratinjau ubah watchdog (`enabled`, `interval` 90-1800). Tidak mengubah apa pun |
+| `ruijie_poe_watchdog_apply` | jalankan plan watchdog. Butuh `confirm_token` dari plan |
+| `ruijie_poe_port_plan` | pratinjau PoE on/off satu port (`port` 1-24, `enabled`). Port 24 butuh `force=true` untuk dimatikan |
+| `ruijie_poe_port_apply` | jalankan plan PoE port. Butuh `confirm_token` dari plan |
+
+Alur tulis: panggil plan dulu, periksa nilai lama dan rollback yang ditampilkan, lalu apply dengan token (sekali pakai, berlaku 5 menit).
+Verifikasi setelah apply: balasan POST dari switch berupa HTML halaman, bukan konfirmasi, jadi cek status di halaman PoE (`poe.cgi`) atau `ruijie_poe`.
+Tes yang sudah dilakukan: port 11 (kosong) dimatikan lalu dinyalakan lagi, dan keduanya terverifikasi di halaman PoE.

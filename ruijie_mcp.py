@@ -658,7 +658,149 @@ def t_poe_restart(a):
 # ─────────────────────────────────────────────────────────────────────────────
 # MCP: definisi tool & dispatch
 # ─────────────────────────────────────────────────────────────────────────────
+def t_poe_watchdog(_):
+    """Baca status watchdog PoE dan interval (GET poe.cgi, read-only)."""
+    page = _get_page("poe.cgi")
+    if page in ("__TIMEOUT__", "__NOCURL__") or len(page) < 500:
+        return f"❌ Halaman PoE tidak terbaca ({len(page)} byte)."
+    m_on = re.search(r'<input[^>]*id="pd"[^>]*>', page)
+    m_iv = re.search(r'id="poeInterval"', page) and re.search(r'name="poeinterval"[^>]*value="(\d+)"', page)
+    enabled = bool(m_on and "checked" in m_on.group(0))
+    interval = m_iv.group(1) if m_iv else "?"
+    return f"PoE watchdog: {'aktif' if enabled else 'nonaktif'}, interval {interval} detik (rentang 90-1800)."
+
+
+def t_poe_forced(_):
+    """Baca status Non-Standard (Forced PoE) per port dari baris tabel PoE (read-only)."""
+    page = _get_page("poe.cgi")
+    if page in ("__TIMEOUT__", "__NOCURL__") or len(page) < 500:
+        return f"❌ Halaman PoE tidak terbaca ({len(page)} byte)."
+    lines = []
+    for row in re.findall(r"<tr>(.*?)</tr>", page, re.S):
+        m = re.search(r"Port\s+(\d+)", row)
+        if not m:
+            continue
+        num = int(m.group(1))
+        ns = re.search(r'<input[^>]*type="checkbox"[^>]*id="button_\d+"[^>]*', row)
+        lines.append(f"Port {num}: Non-Standard={'on' if ns and 'checked' in ns.group(0) else 'off'}")
+    if not lines:
+        return "❌ Baris port PoE tidak terbaca."
+    return "\n".join(lines)
+
+
+# ─── Tool tulis: plan → apply (dua langkah, token sekali pakai) ───────────────
+_WD_RANGE = (90, 1800)
+
+
+def _read_watchdog():
+    page = _get_page("poe.cgi")
+    if page in ("__TIMEOUT__", "__NOCURL__") or len(page) < 500:
+        return None, None
+    m_on = re.search(r'<input[^>]*id="pd"[^>]*>', page)
+    m_iv = re.search(r'name="poeinterval"[^>]*value="(\d+)"', page)
+    return bool(m_on and "checked" in m_on.group(0)), (int(m_iv.group(1)) if m_iv else None)
+
+
+def t_poe_watchdog_plan(a):
+    enabled = bool(a["enabled"])
+    interval = int(a.get("interval", 300))
+    if not (_WD_RANGE[0] <= interval <= _WD_RANGE[1]):
+        return f"❌ interval harus {_WD_RANGE[0]}..{_WD_RANGE[1]} detik."
+    cur_on, cur_iv = _read_watchdog()
+    if cur_on is None:
+        return "❌ Tidak bisa membaca status watchdog sekarang. Plan dibatalkan."
+    tok = _new_token("poe_watchdog", {"enabled": enabled, "interval": interval})
+    return (f"⚠️ PRATINJAU (belum dieksekusi)\n"
+            f"  aksi : watchdog PoE {'aktif' if enabled else 'nonaktif'}, interval {interval} detik\n"
+            f"  nilai lama: {'aktif' if cur_on else 'nonaktif'}, interval {cur_iv} detik\n"
+            f"  via  : POST post_poe_watchdog.cgi (poe_wd_button, poe_interval)\n"
+            f"  risiko: RENDAH. Watchdog hanya ping-reboot perangkat yang tidak merespons.\n"
+            f"  rollback: jalankan ruijie_poe_watchdog_plan enabled={str(cur_on).lower()} interval={cur_iv}, lalu apply.\n\n"
+            f"Untuk eksekusi, panggil ruijie_poe_watchdog_apply dengan confirm_token=\"{tok}\"")
+
+
+def t_poe_watchdog_apply(a):
+    tok = a.get("confirm_token")
+    if not tok:
+        return "❌ butuh confirm_token dari ruijie_poe_watchdog_plan."
+    rec = PENDING.get(tok)
+    bad = _check_token(tok, "poe_watchdog")
+    if bad:
+        return bad
+    PENDING.pop(tok, None)  # token sekali pakai
+    args = rec[1]
+    out = _post("post_poe_watchdog.cgi", {"poe_wd_button": 1 if args["enabled"] else 0,
+                                          "poe_interval": args["interval"]})
+    if out in ("__TIMEOUT__", "__NOCURL__"):
+        return f"🟡 perintah terkirim tapi balasan timeout ({out}). Cek ruijie_poe_watchdog."
+    return f"✅ watchdog dikirim. balasan: {out[:200]!r}. Verifikasi dengan ruijie_poe_watchdog."
+
+
+def t_poe_port_plan(a):
+    port = int(a["port"]); enabled = bool(a["enabled"]); force = bool(a.get("force", False))
+    if not 1 <= port <= 24:
+        return "❌ PoE hanya untuk port 1..24 (port 25/26 tidak mendukung PoE)."
+    if not enabled and port == 24 and not force:
+        return "❌ Port 24 adalah uplink ke MikroTik. Matikan PoE-nya butuh force=true."
+    page = _get_page("poe.cgi")
+    if page in ("__TIMEOUT__", "__NOCURL__") or len(page) < 500:
+        return "❌ Tidak bisa membaca status PoE sekarang. Plan dibatalkan."
+    row = None
+    for r in re.findall(r"<tr>(.*?)</tr>", page, re.S):
+        if re.search(rf"Port\s+{port}\s*</td>", r):
+            row = r
+            break
+    if row is None:
+        return f"❌ Baris port {port} tidak ditemukan di halaman PoE."
+    m = re.search(rf'<input[^>]*id="checkBtn_{port - 1}"[^>]*>', row)
+    if not m:
+        return f"❌ Kontrol PoE untuk port {port} tidak ditemukan."
+    cur_on = "checked" in m.group(0)
+    pw = re.search(r'<span data-d="(\d+)"', row)
+    watt = f"{int(pw.group(1)) / 1000:.1f}" if pw else "?"
+    tok = _new_token("poe_port", {"port": port, "enabled": enabled})
+    warn = ("  ⚠️ port ini sedang menyuplai " + watt + " W. Mematikan PoE akan mematikan perangkat di port itu.\n"
+            if cur_on and not enabled else "")
+    return (f"⚠️ PRATINJAU (belum dieksekusi)\n"
+            f"  aksi : PoE port {port} {'ON' if enabled else 'OFF'}\n"
+            f"  nilai lama: {'ON' if cur_on else 'OFF'} ({watt} W)\n"
+            f"  via  : POST poe.cgi (mode, portid={port - 1})\n"
+            f"  risiko: SEDANG. Perangkat di port ini mati atau hidup lagi.\n"
+            f"{warn}"
+            f"  rollback: ruijie_poe_port_plan port={port} enabled={str(cur_on).lower()}, lalu apply.\n\n"
+            f"Untuk eksekusi, panggil ruijie_poe_port_apply dengan confirm_token=\"{tok}\"")
+
+
+def t_poe_port_apply(a):
+    tok = a.get("confirm_token")
+    if not tok:
+        return "❌ butuh confirm_token dari ruijie_poe_port_plan."
+    rec = PENDING.get(tok)
+    bad = _check_token(tok, "poe_port")
+    if bad:
+        return bad
+    PENDING.pop(tok, None)
+    args = rec[1]
+    # portid 0-based, sama dengan kontrol checkBtn_N di halaman PoE
+    out = _post("poe.cgi", {"mode": 1 if args["enabled"] else 0, "portid": args["port"] - 1})
+    if out in ("__TIMEOUT__", "__NOCURL__"):
+        return f"🟡 perintah terkirim tapi balasan timeout ({out}). Cek ruijie_poe."
+    return f"✅ PoE port {args['port']} dikirim. balasan: {out[:200]!r}. Verifikasi dengan ruijie_poe."
+
+
 TOOLS = [
+    {"name": "ruijie_poe_watchdog_plan", "description": "TULIS (langkah 1/2): pratinjau ubah watchdog PoE. Tidak mengubah apa pun.",
+     "inputSchema": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "interval": {"type": "integer"}}, "required": ["enabled"], "additionalProperties": False}},
+    {"name": "ruijie_poe_watchdog_apply", "description": "TULIS (langkah 2/2): jalankan plan watchdog. Butuh confirm_token dari plan.",
+     "inputSchema": {"type": "object", "properties": {"confirm_token": {"type": "string"}}, "required": ["confirm_token"], "additionalProperties": False}},
+    {"name": "ruijie_poe_port_plan", "description": "TULIS (langkah 1/2): pratinjau PoE on/off satu port (1-24). Tidak mengubah apa pun.",
+     "inputSchema": {"type": "object", "properties": {"port": {"type": "integer"}, "enabled": {"type": "boolean"}, "force": {"type": "boolean"}}, "required": ["port", "enabled"], "additionalProperties": False}},
+    {"name": "ruijie_poe_port_apply", "description": "TULIS (langkah 2/2): jalankan plan PoE port. Butuh confirm_token dari plan.",
+     "inputSchema": {"type": "object", "properties": {"confirm_token": {"type": "string"}}, "required": ["confirm_token"], "additionalProperties": False}},
+    {"name": "ruijie_poe_watchdog", "description": "Status PoE watchdog dan interval ping (read-only).",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "ruijie_poe_forced", "description": "Status Non-Standard (Forced PoE) per port (read-only).",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "ruijie_health", "description": "Cek jalur ke switch: Web UI + SNMP siap/tidak. Pakai ini dulu kalau tool lain gagal.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "ruijie_system_info", "description": "Info sistem switch (model, firmware, MAC, SN, IP, uptime, status cloud). SNMP dulu, lalu Web UI.",
@@ -698,6 +840,12 @@ DISPATCH = {
     "ruijie_system_info": t_system_info,
     "ruijie_ports": t_ports,
     "ruijie_poe": t_poe,
+    "ruijie_poe_watchdog_plan": t_poe_watchdog_plan,
+    "ruijie_poe_watchdog_apply": t_poe_watchdog_apply,
+    "ruijie_poe_port_plan": t_poe_port_plan,
+    "ruijie_poe_port_apply": t_poe_port_apply,
+    "ruijie_poe_watchdog": t_poe_watchdog,
+    "ruijie_poe_forced": t_poe_forced,
     "ruijie_mac_table": t_mac_table,
     "ruijie_dhcp_snooping": t_dhcp_snooping,
     "ruijie_cloud_status": t_cloud_status,
